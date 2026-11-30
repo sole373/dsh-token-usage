@@ -109,6 +109,21 @@ ok(
   normalizeLeaderboardEntry({ id: 'x/y', name: 'Y', pricing: { prompt: null } }).price === null,
   '价格为 null 时归一成 null，不变成 0（0 会被当成免费）',
 )
+// 编程类竞技场 ELO 只认编程类目：3D 的 1600 不能冒充编程分，fullstack 的 1300 才是。
+const arenaCoded = normalizeLeaderboardEntry({
+  id: 'x/arena-coder',
+  name: 'Arena Coder',
+  benchmarks: {
+    design_arena: [
+      { category: '3d', elo: 1600 },
+      { category: 'fullstack', elo: 1300 },
+      { category: 'codecategories', elo: 1250 },
+    ],
+  },
+})
+ok(arenaCoded.codingArena === 1600, '旧字段 codingArena 仍是全类目最高 ELO（1600）')
+ok(arenaCoded.arenaCode === 1300, 'arenaCode 只取编程类目最高 ELO（1300，不是 3D 的 1600）')
+ok(bare.arenaCode === null, '没有竞技场明细时 arenaCode 是 null，不是 0')
 
 // ---- 3. 索引：一个条目注册多个候选名，同一个键只留第一条 --------------------
 const index = buildLeaderboardIndex({
@@ -146,9 +161,9 @@ ok(prefixHit.matchKind === 'prefix', '带日期的榜单 id 靠前缀命中本�
 ok(prefixHit.entry.intel === 50, '取最短前缀（50 那个），不抢 -pro 的 90')
 
 // ---- 5. 任务推荐：规则可复算、过滤器生效、空数据不进榜 ----------------------
-// 六张卡各用不同的主尺子（综合=加权混合、编程=AA coding、科研=intel+长上下文、
-// 办公=办公类竞技场、多模态=模态广度+视觉得分、省钱=有效价）——这是对旧版
-// 「科研≡写文本 19 行逐行相同」的直接回归锁。
+// 六张卡各用不同的主尺子（综合=加权混合、编程=AA coding，缺失退到编程类 arena ELO、
+// 科研=intel+长上下文、办公=办公类竞技场、多模态=模态广度+视觉得分、省钱=有效价）——
+// 这是对旧版「科研≡写文本 19 行逐行相同」的直接回归锁。
 const taskEntries = [
   {
     name: 'Strong', intel: 80, coding: 70, agentic: 75, ctx: 100000, price: 5,
@@ -156,11 +171,16 @@ const taskEntries = [
   },
   {
     name: 'Coder', intel: 60, coding: 90, agentic: 50, ctx: 200000, price: 2,
-    image: false, video: false, audio: false, codingArena: null, arenaOffice: null, arenaVisual: null, key: 'coder',
+    image: false, video: false, audio: false, codingArena: null, arenaCode: null, arenaOffice: null, arenaVisual: null, key: 'coder',
+  },
+  {
+    // AA 编程指数缺失，但有编程类竞技场 ELO：应作为兜底进榜，且标出来源。
+    name: 'ArenaCoder', intel: 50, coding: null, agentic: null, ctx: 100000, price: 1.5,
+    image: false, video: false, audio: false, codingArena: null, arenaCode: 1250, arenaOffice: null, arenaVisual: null, key: 'arenacoder',
   },
   {
     name: 'Cheap', intel: 45, coding: null, agentic: null, ctx: 8000, price: 0.2,
-    image: false, video: false, audio: false, codingArena: null, arenaOffice: null, arenaVisual: null, key: 'cheap',
+    image: false, video: false, audio: false, codingArena: null, arenaCode: null, arenaOffice: null, arenaVisual: null, key: 'cheap',
   },
   {
     name: 'Weak', intel: 10, coding: null, agentic: null, ctx: 4000, price: 0.05,
@@ -203,11 +223,15 @@ ok(
 )
 ok(byId.coding.rows[0].name === 'Coder', '编程：AA 编码指数最高的排第一')
 ok(byId.coding.rows[0].value === 90, '编程展示的是用于排序的那个值')
+ok(byId.coding.rows[0].valueLabel.zh === 'AA 编程指数', 'AA 指数行标出真实来源')
+const arenaRow = byId.coding.rows.find((r) => r.name === 'ArenaCoder')
+ok(arenaRow !== undefined && arenaRow.value === 1250, 'AA 指数缺失时退到编程类竞技场 ELO（1250）')
+ok(arenaRow?.valueLabel?.zh === '编程竞技场 ELO', 'ELO 兜底行标出来源，不冒充 AA 指数')
 ok(
   byId.coding.rows.some((r) => r.name === 'Cheap') === false,
-  '没有 AA 编码指数的模型不进编程榜（严格口径，不用 arena 冒充）',
+  '没有 AA 编码指数、也没有编程类竞技场 ELO 的模型不进编程榜（不用全类目 ELO 冒充）',
 )
-ok(byId.coding.rows.some((r) => r.name === 'Blank') === false, '两个指数都没有的模型不进编程榜')
+ok(byId.coding.rows.some((r) => r.name === 'Blank') === false, '两个信号都没有的模型不进编程榜')
 ok(
   byId.research.rows.length === 1 && byId.research.rows[0].name === 'Longmind',
   '科研：只留上下文 ≥ 1,000,000 的模型（2M 的 Longmind 进榜，其余全落选）',
@@ -228,7 +252,7 @@ ok(
 )
 ok(byId.value.rows[0].name === 'Weak', '省钱：不设能力门槛，裸价最低的排第一（0.05 美元）')
 ok(byId.value.rows.some((r) => r.name === 'Blank') === false, '没有价格的模型不进省钱榜')
-ok(byId.value.rows.length === 7, '省钱榜列全部有价格的模型，弱模型也照实列出')
+ok(byId.value.rows.length === 8, '省钱榜列全部有价格的模型，弱模型也照实列出')
 for (const task of tasks) {
   ok(task.zhRule.length > 0 && task.enRule.length > 0, `${task.id} 带可显示的中英规则说明`)
 }
